@@ -8,9 +8,9 @@ The static scanner (`scripts/audit_skill.py`) assigns the locked verdict strictl
 |---|---|---|---|
 | Any `CRITICAL` finding | `BLOCK` | `2` | Do NOT install or run. Delete quarantine or perform full manual human forensics. |
 | `read_errors > 0`, `symlinks_escaping_root > 0`, or `provenance_skipped > 0` | `INCOMPLETE` | `3` | Fail-closed: audit could not verify every file/boundary (including skipped symlinks, submodules, or case-collisions from Git quarantine). Never report as clean. |
-| Any `HIGH` finding | `HOLD` | `1` | Manual review required before install (includes unexpected scripts, homoglyphs, obfuscation, `eval`, archives/`.pyc`, unknown binaries, media magic-byte mismatches, `NUL` in text, `.gitattributes` `export-ignore`, suspicious helper names). |
-| Any `MEDIUM` finding | `REVIEW` | `4` | Needs context review (external hosts, install prerequisites, secret env refs, outbound network APIs, sudden Latin-script foreign imperatives). Distinct non-zero exit code (`4`) so automated callers cannot confuse `REVIEW` with `CLEAN_STATIC` (`0`). |
-| Zero CRITICAL/HIGH/MEDIUM and zero read errors | `CLEAN_STATIC` | `0` | Static checks passed only — AI social-engineering review + human sign-off are still mandatory. Never call anything "100% safe". |
+| Any `HIGH` finding | `HOLD` | `1` | Manual review required before install (includes unexpected scripts, homoglyphs, obfuscation, `eval`, Python AST dangerous aliases, excessive `allowed-tools` frontmatter, archives/`.pyc`, unknown binaries, media magic-byte mismatches, `NUL` in text, `.gitattributes` `export-ignore`, suspicious helper names). |
+| Any `MEDIUM` finding | `REVIEW` | `4` | Needs context review (unpinned `npx`/`pip install`/`npm install`/`curl`/`wget` in skill Markdown, external hosts, install prerequisites, secret env refs, outbound network APIs, sudden Latin-script foreign imperatives). Distinct non-zero exit code (`4`) so automated callers cannot confuse `REVIEW` with `CLEAN_STATIC` (`0`). |
+| Zero CRITICAL/HIGH/MEDIUM and zero read errors | `CLEAN_STATIC` | `0` | **No matching static risk patterns found (NOT a guarantee of safety).** AI social-engineering review + human sign-off are still mandatory. Never call anything "100% safe". |
 
 ## Profile Comparison (`skill` vs `repo`)
 
@@ -22,7 +22,11 @@ The static scanner (`scripts/audit_skill.py`) assigns the locked verdict strictl
 | Other native/script binaries (`.so`, `.dylib`, `.wasm`, `.jar`, `.vbs`) | `CRITICAL` | `HIGH` |
 | `surge.sh` hosting reference | `CRITICAL` | `HIGH` |
 | `eth_call` (EtherHiding) | `CRITICAL` | `HIGH` |
-| `runInThisContext`, self-overwrite, LOLBins, `curl\|sh`, `irm\|iex`, fake delimiters, multilingual injection, `CIPHER_DECODE_DIRECTIVE`, `ENCODED_PAYLOAD_HIDDEN_FINDING` (when inner rule is `CRITICAL`), Unicode tags, bidi overrides, malicious `.git/config` or active hooks | `CRITICAL` | `CRITICAL` |
+| `runInThisContext`, self-overwrite, LOLBins, `curl\|sh`, `base64 -d \| sh`, `irm\|iex`, destructive `rm -rf ~/`, reverse shells, `env \| curl` exfil, fake delimiters, multilingual injection, `CIPHER_DECODE_DIRECTIVE`, `ENCODED_PAYLOAD_HIDDEN_FINDING` (when inner rule is `CRITICAL`), Unicode tags, bidi overrides, malicious `.git/config` or active hooks | `CRITICAL` | `CRITICAL` |
+| Persistence writes (`~/.bashrc`, `~/.ssh/authorized_keys`, cron, LaunchAgents, Run keys, `schtasks /create`) and AI agent config tampering (`.claude/settings.json`, `.codex/config.toml`, `.mcp.json`, `hooks.json`, writes to `CLAUDE.md`/`AGENTS.md`, `--dangerously-skip-permissions`) | `CRITICAL` | `HIGH` |
+| Excessive `SKILL.md` frontmatter `allowed-tools` (`Bash(*)`, `Write(*)`, `*`, bare `Bash`) | `HIGH` | `HIGH` |
+| Python AST dangerous calls / import aliases (`from os import system as s`, `getattr(os, 'system')`, `__import__`) | `HIGH` | `MEDIUM` |
+| Unpinned `npx`/`pip install`/`npm install`/`curl`/`wget` commands in Markdown | `MEDIUM` | Not flagged by `UNPINNED_CMD_IN_SKILL` |
 | `child_process` / `subprocess` / `os.system` | `HIGH` | `LOW` (still inspect!) |
 | `eval(` / `new Function(` / `exec(` | `HIGH` | `MEDIUM` |
 | `doctor.mjs` / `preflight.mjs` / `check-tsconfig.mjs` / `check-env.mjs` | `HIGH` | Not flagged by filename alone (content still scanned) |

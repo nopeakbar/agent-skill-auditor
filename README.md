@@ -23,10 +23,10 @@ agent-skill-auditor/
 │   ├── severity-and-rules.md        # Severity matrix, skill vs repo profiles, safe web-search rules
 │   └── multilingual-evasion.md      # Unicode confusables, Trojan Source, tags, multilingual evasion
 ├── scripts/
-│   ├── audit_skill.py               # Read-only, fail-closed static auditor (v1.3.0)
+│   ├── audit_skill.py               # Read-only, fail-closed static auditor (v1.4.0)
 │   └── quarantine_fetch.py          # Safe HTTPS Git quarantine fetcher (ls-tree -l + chunked cat-file)
 ├── tests/
-│   └── test_skill_auditor.py        # 40 unit tests (synthetic fixtures; zero external deps)
+│   └── test_skill_auditor.py        # 52 unit tests (synthetic fixtures; zero external deps)
 ├── .github/workflows/ci.yml         # Cross-platform CI (Windows + Linux, Python 3.12)
 ├── LICENSE                          # MIT
 └── README.md
@@ -40,11 +40,11 @@ The scanner locks the floor verdict from counts and coverage. An AI reviewer rea
 
 | Verdict | Exit Code | Trigger |
 |---|---|---|
-| `BLOCK` | `2` | Any `CRITICAL` finding (e.g., `.exe`/native binary, bundled `node_modules/` in `skill` mode, `@tsconfig/strictest/*.js`, `surge.sh`, `runInThisContext`, `eth_call`, self-overwrite, `curl\|sh`, `irm\|iex`, credential/wallet paths, malicious `.git/config` or hooks, fake system delimiters, multilingual prompt injection, cipher decode-and-execute directives, bidi override, Unicode Tags). |
+| `BLOCK` | `2` | Any `CRITICAL` finding (e.g., `.exe`/native binary, bundled `node_modules/` in `skill` mode, `@tsconfig/strictest/*.js`, `surge.sh`, `runInThisContext`, `eth_call`, self-overwrite, `curl\|sh`, `base64 -d \| sh`, `irm\|iex`, destructive `rm -rf ~/`, reverse shells, persistence writes to `~/.bashrc`/`authorized_keys`/cron/Run, `env \| curl` exfiltration, agent config tampering such as `~/.claude/settings.json`/`.mcp.json`/`hooks.json`, credential/wallet paths, malicious `.git/config` or hooks, fake system delimiters, multilingual prompt injection, cipher decode-and-execute directives, bidi override, Unicode Tags). |
 | `INCOMPLETE` | `3` | `read_errors > 0`, escaping symlink/junction, or `provenance_skipped > 0` (e.g., symlink, submodule, or case-collision skipped by quarantine fetcher). |
-| `HOLD` | `1` | Any `HIGH` finding (e.g., `eval`/`new Function`, `child_process`/`subprocess` in `skill` mode, archives `.zip`/`.tar`/`.gz`/`.7z`/`.rar` or bytecode `.pyc`/`.pyo`, fake media magic-byte mismatches, unknown binaries or `NUL` in text, `.gitattributes` `export-ignore`/`filter=`, zero-width chars, homoglyph dot `․` U+2024, mixed-script homoglyph tokens, unexpected non-dominant Unicode script blocks including Myanmar/Javanese/Runic, HTML comment directives, Base64/Hex blobs, suspicious helper names like `doctor.mjs` in `skill` mode). |
-| `REVIEW` | `4` | Any `MEDIUM` finding (e.g., external shorteners/paste hosts/IP literals, install prerequisites, sensitive env var references, outbound HTTP APIs, sudden Latin-script foreign imperatives). Non-zero exit code (`4`) so automated checks cannot mistake `REVIEW` for `CLEAN_STATIC` (`0`). |
-| `CLEAN_STATIC` | `0` | Zero `CRITICAL`/`HIGH`/`MEDIUM` findings and zero read errors. Still requires contextual review and human sign-off. |
+| `HOLD` | `1` | Any `HIGH` finding (e.g., `eval`/`new Function`, `child_process`/`subprocess` or Python AST dangerous import aliases like `from os import system as s` in `skill` mode, overly broad `allowed-tools: Bash(*)` frontmatter, archives `.zip`/`.tar`/`.gz`/`.7z`/`.rar` or bytecode `.pyc`/`.pyo`, fake media magic-byte mismatches, unknown binaries or `NUL` in text, `.gitattributes` `export-ignore`/`filter=`, zero-width chars, homoglyph dot `․` U+2024, mixed-script homoglyph tokens, unexpected non-dominant Unicode script blocks including Myanmar/Javanese/Runic, HTML comment directives, Base64/Hex blobs, suspicious helper names like `doctor.mjs` in `skill` mode). |
+| `REVIEW` | `4` | Any `MEDIUM` finding (e.g., unpinned `npx`/`pip install`/`npm install`/`curl`/`wget` commands in `SKILL.md`, external shorteners/paste hosts/IP literals, install prerequisites, sensitive env var references, outbound HTTP APIs, sudden Latin-script foreign imperatives). Non-zero exit code (`4`) so automated checks cannot mistake `REVIEW` for `CLEAN_STATIC` (`0`). |
+| `CLEAN_STATIC` | `0` | Zero `CRITICAL`/`HIGH`/`MEDIUM` findings and zero read errors. **Means "no matching static risk patterns found" — NOT a guarantee of safety.** Still requires contextual review and human sign-off. |
 
 ---
 
@@ -107,6 +107,7 @@ Then ask your agent:
 
 ## What It Detects
 
+- **Behavioral shell, Python AST & agent-tamper checks:** Destructive filesystem commands (`rm -rf ~/`, `Remove-Item -Recurse -Force`, `format C:`), reverse shells (`/dev/tcp/`, `bash -i >&`, `nc -e`, `socat exec:`), persistence (`~/.bashrc`, `~/.ssh/authorized_keys`, cron, LaunchAgents, `schtasks /create`, Run keys), obfuscated pipe-to-shell (`base64 -d | sh`, `xxd -r | sh`), exfiltration (`env | curl`, `curl -d @`), AI agent config/permission tampering (`.claude/settings.json`, `.codex/config.toml`, `.mcp.json`, `hooks.json`, writes to `CLAUDE.md`/`AGENTS.md`/`GEMINI.md`, `--dangerously-skip-permissions`, `approval_policy = "never"`), excessive `SKILL.md` frontmatter `allowed-tools` (`Bash(*)`, `Write(*)`, `*`), stdlib `ast` inspection of Python import aliases (`from os import system as s`, `getattr(os, 'system')`, `__import__`), and `REVIEW` flagging for unpinned `npx`/`pip install`/`npm install`/`curl`/`wget` commands in skill Markdown.
 - **Supply-chain & campaign IoCs:** `dxgibudget.exe`, `icmhost.exe`, `Microsoft\Windows\ICM`, `RobloxCookies.dat`, `PRESET_GRAMMAR`, `openclaw-core`, `surge.sh`, bundled `node_modules/` (in `skill` mode), `@tsconfig/strictest/*.js` (official package is JSON-only), `runInThisContext`, `eth_call` (EtherHiding), self-overwriting scripts, `catch` blocks masking errors with `status: ok`.
 - **Multilingual prompt injection (15 languages):** English, Indonesian/Malay, Chinese (Simplified & Traditional), Japanese, Korean, Spanish, French, German, Portuguese, Russian, Hindi, Arabic, Vietnamese, Thai, and Turkish — including dual-pass scanning (original NFKC + homoglyph skeleton so real Cyrillic/Greek regexes aren't corrupted) and a scoped leetspeak pass.
 - **Cipher & encoded payloads (safe, depth=1, zero execution):** `CIPHER_DECODE_DIRECTIVE` across 15 languages, in-memory Base64 (`>= 24` chars) and printable Hex (`>= 24` even chars) decode-and-rescan (random SHA hashes are ignored), and ROT13 rescan gated on `rot13` mentions.
@@ -121,7 +122,7 @@ Then ask your agent:
 python -X utf8 -m unittest discover -s tests -v
 ```
 
-All 40 unit tests run offline using temporary synthetic fixtures and pure stdlib `unittest`.
+All 52 unit tests run offline using temporary synthetic fixtures and pure stdlib `unittest`.
 
 ---
 
