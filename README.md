@@ -7,7 +7,7 @@ Designed to help developers inspect untrusted skills **before** installing or le
 - **Pure Python 3.12+ standard library** (zero external dependencies, zero `node_modules/`, zero binaries)
 - **Strictly read-only & zero execution** during audit
 - **Fail-closed coverage ledger** (`read_errors > 0` or escaping symlinks force `INCOMPLETE`, never silent pass)
-- **Safe Git quarantine fetcher** (disables hooks, `fsmonitor`, symlinks, submodules, and LFS filters; extracts via `git archive` + Python `tarfile` checks)
+- **Safe Git quarantine fetcher** (disables hooks, `fsmonitor`, symlinks, submodules, and LFS filters; extracts all blobs via `git ls-tree -r -z` + `git cat-file --batch` — immune to `.gitattributes` `export-ignore`)
 - **Multilingual & anti-obfuscation checks** (15 languages + Unicode script profiling + homoglyphs + bidi/Trojan Source + Unicode Tags + leetspeak + safe in-memory Base64/Hex/gated-ROT13 decode & rescan)
 
 > **Honest Scope & Limitations:** This is a **static preflight auditor**, NOT a replacement for an OS antivirus/EDR (like Microsoft Defender or CrowdStrike). A `CLEAN_STATIC` result does **not** mean "100% safe" — it only means static checks found no matching risk signals. Always combine static scanning with careful manual/read-only review and keep auto-approve disabled for unfamiliar repositories.
@@ -23,10 +23,10 @@ agent-skill-auditor/
 │   ├── severity-and-rules.md        # Severity matrix, skill vs repo profiles, safe web-search rules
 │   └── multilingual-evasion.md      # Unicode confusables, Trojan Source, tags, multilingual evasion
 ├── scripts/
-│   ├── audit_skill.py               # Read-only, fail-closed static auditor (v1.1.1)
-│   └── quarantine_fetch.py          # Safe HTTPS Git quarantine fetcher + tarfile extractor
+│   ├── audit_skill.py               # Read-only, fail-closed static auditor (v1.2.0)
+│   └── quarantine_fetch.py          # Safe HTTPS Git quarantine fetcher (ls-tree + cat-file)
 ├── tests/
-│   └── test_skill_auditor.py        # 27 unit tests (synthetic fixtures; zero external deps)
+│   └── test_skill_auditor.py        # 30 unit tests (synthetic fixtures; zero external deps)
 ├── .github/workflows/ci.yml         # Cross-platform CI (Windows + Linux, Python 3.12)
 ├── LICENSE                          # MIT
 └── README.md
@@ -42,7 +42,7 @@ The scanner locks the floor verdict from counts and coverage. An AI reviewer rea
 |---|---|---|
 | `BLOCK` | `2` | Any `CRITICAL` finding (e.g., `.exe`/native binary, bundled `node_modules/` in `skill` mode, `@tsconfig/strictest/*.js`, `surge.sh`, `runInThisContext`, `eth_call`, self-overwrite, `curl\|sh`, `irm\|iex`, credential/wallet paths, malicious `.git/config` or hooks, fake system delimiters, multilingual prompt injection, cipher decode-and-execute directives, bidi override, Unicode Tags). |
 | `INCOMPLETE` | `3` | `read_errors > 0` or symlink pointing outside target root (fail-closed). |
-| `HOLD` | `1` | Any `HIGH` finding (e.g., `eval`/`new Function`, `child_process`/`subprocess` in `skill` mode, zero-width chars, homoglyph dot `․` U+2024, mixed-script homoglyph tokens, unexpected non-dominant Unicode script blocks including Myanmar/Javanese/Runic, HTML comment directives, Base64/Hex blobs, suspicious helper names like `doctor.mjs` in `skill` mode). |
+| `HOLD` | `1` | Any `HIGH` finding (e.g., `eval`/`new Function`, `child_process`/`subprocess` in `skill` mode, archives `.zip`/`.tar`/`.gz`/`.7z`/`.rar` or bytecode `.pyc`/`.pyo`, `.gitattributes` `export-ignore`/`filter=`, zero-width chars, homoglyph dot `․` U+2024, mixed-script homoglyph tokens, unexpected non-dominant Unicode script blocks including Myanmar/Javanese/Runic, HTML comment directives, Base64/Hex blobs, suspicious helper names like `doctor.mjs` in `skill` mode). |
 | `REVIEW` | `0` | Any `MEDIUM` finding (e.g., external shorteners/paste hosts/IP literals, install prerequisites, sensitive env var references, outbound HTTP APIs, sudden Latin-script foreign imperatives). |
 | `CLEAN_STATIC` | `0` | Zero `CRITICAL`/`HIGH`/`MEDIUM` findings and zero read errors. Still requires contextual review and human sign-off. |
 
@@ -61,7 +61,7 @@ python -X utf8 scripts/quarantine_fetch.py "https://github.com/<owner>/<repo>.gi
 - Creates an isolated temp folder outside all active agent directories (`.agents`, `.claude`, `.codex`, `.cursor`, `.gemini`, `.openclaw`).
 - Refuses `surge.sh`, shorteners, raw IP literals, `file://`, `ext::`, and `ssh://`.
 - Runs `git clone --depth 1 --no-checkout --no-tags` with `core.hooksPath=NUL` (`/dev/null`), `core.fsmonitor=false`, `core.symlinks=false`, `submodule.recurse=false`, and LFS filters disabled.
-- Pins the exact commit SHA in `provenance.json` and extracts regular files only via `git archive` + strict `tarfile` checks (blocks `..` path traversal, symlinks, hardlinks, and device files).
+- Pins the exact commit SHA in `provenance.json` and extracts **every** regular blob directly via `git ls-tree -r -z --full-tree` + `git cat-file --batch` (immune to `.gitattributes` `export-ignore`/`export-subst`/filters; skips symlinks and submodules; blocks `..` path traversal and enforces file-count/size limits).
 
 ### 2. Audit a local directory
 
@@ -120,7 +120,7 @@ Then ask your agent:
 python -X utf8 -m unittest discover -s tests -v
 ```
 
-All 27 unit tests run offline using temporary synthetic fixtures and pure stdlib `unittest`.
+All 30 unit tests run offline using temporary synthetic fixtures and pure stdlib `unittest`.
 
 ---
 

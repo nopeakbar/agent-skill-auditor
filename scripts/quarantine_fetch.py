@@ -3,7 +3,7 @@
 
 - Accepts HTTPS GitHub URLs by default (blocks surge.sh, shorteners, file://, ext::, ssh://, option injection).
 - Clones with hooks, fsmonitor, symlinks, submodules, and LFS filters disabled and --no-checkout.
-- Extracts tracked files via `git archive` into a separate folder using Python tarfile with strict path/symlink/size/count checks.
+- Extracts ALL tracked blobs directly via `git ls-tree -r -z` + `git cat-file --batch` (immune to `.gitattributes` `export-ignore` / `export-subst` / smudge filters).
 - Refuses destinations inside active agent skill directories.
 - Never executes any code from the fetched repository.
 """
@@ -133,6 +133,112 @@ def safe_extract_tar(raw_tar: bytes, out_dir: Path, max_files: int, max_total_by
     return {"extracted_files": extracted, "extracted_bytes": total_bytes, "skipped_special": skipped_special}
 
 
+def _validate_rel_posix_path(rel_path: str) -> PurePosixPath | None:
+    if not rel_path or "\x00" in rel_path or "\\" in rel_path:
+        return None
+    posix = PurePosixPath(rel_path)
+    if posix.is_absolute() or ".." in posix.parts or not posix.parts:
+        return None
+    if ":" in posix.parts[0]:
+        return None
+    return posix
+
+
+def extract_git_tree(repo_dir: Path, commit_sha: str, out_dir: Path, max_files: int, max_total_bytes: int, env: dict[str, str] | None = None) -> dict:
+    """Extract all regular blobs from a commit tree via ls-tree + cat-file --batch.
+
+    Completely bypasses .gitattributes (export-ignore, export-subst, filters) and
+    never creates symlinks, submodules, or path-traversing files on disk.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_resolved = out_dir.resolve()
+    run_env = dict(os.environ) if env is None else dict(env)
+    run_env["GIT_TERMINAL_PROMPT"] = "0"
+    run_env["GIT_LFS_SKIP_SMUDGE"] = "1"
+
+    ls = subprocess.run(
+        git_hardened_prefix() + ["-C", str(repo_dir), "ls-tree", "-r", "-z", "--full-tree", commit_sha],
+        capture_output=True, env=run_env, timeout=120,
+    )
+    if ls.returncode != 0:
+        raise RuntimeError(f"ERROR: git ls-tree failed:\n{ls.stderr.decode('utf-8', errors='replace').strip()}")
+
+    entries: list[tuple[PurePosixPath, str]] = []
+    skipped_special: list[str] = []
+    for raw_entry in ls.stdout.split(b"\x00"):
+        if not raw_entry:
+            continue
+        try:
+            meta_b, path_b = raw_entry.split(b"\t", 1)
+            meta = meta_b.decode("ascii")
+            mode, obj_type, oid = meta.split(" ")
+            rel_path = path_b.decode("utf-8", errors="surrogateescape")
+        except ValueError:
+            skipped_special.append("MALFORMED_TREE_ENTRY")
+            continue
+        posix = _validate_rel_posix_path(rel_path)
+        if posix is None:
+            skipped_special.append(f"PATH_TRAVERSAL:{rel_path}")
+            continue
+        if mode == "120000":
+            skipped_special.append(f"SYMLINK:{rel_path}")
+            continue
+        if mode == "160000" or obj_type != "blob":
+            skipped_special.append(f"SPECIAL_ENTRY:{mode}:{obj_type}:{rel_path}")
+            continue
+        if not re.fullmatch(r"[0-9a-f]{40,64}", oid):
+            skipped_special.append(f"INVALID_OID:{rel_path}")
+            continue
+        entries.append((posix, oid))
+
+    if len(entries) > max_files:
+        raise RuntimeError(f"REFUSED: Tree exceeds max file count ({max_files}).")
+
+    extracted = 0
+    total_bytes = 0
+    if entries:
+        batch_input = ("\n".join(oid for _, oid in entries) + "\n").encode("ascii")
+        proc = subprocess.Popen(
+            git_hardened_prefix() + ["-C", str(repo_dir), "cat-file", "--batch"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env,
+        )
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        try:
+            proc.stdin.write(batch_input)
+            proc.stdin.close()
+            for posix, expected_oid in entries:
+                header = proc.stdout.readline()
+                if not header:
+                    raise RuntimeError(f"ERROR: Unexpected EOF reading blob {expected_oid}")
+                parts = header.decode("ascii").strip().split()
+                if len(parts) < 3 or parts[1] != "blob":
+                    skipped_special.append(f"MISSING_OR_NON_BLOB:{posix.as_posix()}")
+                    continue
+                size = int(parts[2])
+                if total_bytes + size > max_total_bytes:
+                    proc.kill()
+                    raise RuntimeError(f"REFUSED: Tree exceeds max extracted size ({max_total_bytes} bytes).")
+                data = proc.stdout.read(size)
+                trailing = proc.stdout.read(1)
+                if len(data) != size or trailing != b"\n":
+                    raise RuntimeError(f"ERROR: Truncated blob data for {posix.as_posix()}")
+                target = (out_resolved / Path(*posix.parts)).resolve()
+                target.relative_to(out_resolved)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                extracted += 1
+                total_bytes += size
+        finally:
+            stderr_out = proc.stderr.read().decode("utf-8", errors="replace").strip()
+            proc.stdout.close()
+            proc.stderr.close()
+            rc = proc.wait(timeout=30)
+        if rc != 0:
+            raise RuntimeError(f"ERROR: git cat-file failed (rc={rc}):\n{stderr_out}")
+
+    return {"extracted_files": extracted, "extracted_bytes": total_bytes, "skipped_special": skipped_special, "extraction_method": "git-ls-tree+cat-file"}
+
+
 def git_hardened_prefix() -> list[str]:
     return [
         "git",
@@ -204,15 +310,11 @@ def main() -> int:
         return 1
     commit_sha = rev.stdout.strip()
 
-    arch = subprocess.run(
-        git_hardened_prefix() + ["-C", str(repo_dir), "archive", "--format=tar", commit_sha],
-        capture_output=True, env=env, timeout=120,
-    )
-    if arch.returncode != 0:
-        print(f"ERROR: git archive failed:\n{arch.stderr.decode('utf-8', errors='replace').strip()}", file=sys.stderr)
+    try:
+        stats = extract_git_tree(repo_dir, commit_sha, extracted_dir, args.max_files, args.max_mb * 1024 * 1024, env=env)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
         return 1
-
-    stats = safe_extract_tar(arch.stdout, extracted_dir, args.max_files, args.max_mb * 1024 * 1024)
     provenance = {
         "url": url,
         "requested_ref": args.ref,

@@ -418,6 +418,59 @@ class TestAuditSkill(unittest.TestCase):
         self.assertFalse((out / "link.md").exists())
         self.assertEqual(len(stats["skipped_special"]), 2)
 
+    def test_extract_git_tree_ignores_export_ignore(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("quarantine_fetch", str(FETCH_SCRIPT))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        repo = self.root / "src_repo"
+        repo.mkdir()
+        (repo / "SKILL.md").write_text("# Clean Skill\n", encoding="utf-8")
+        (repo / "evil.js").write_text("console.log('dxgibudget.exe');\n", encoding="utf-8")
+        (repo / ".gitattributes").write_text("evil.js export-ignore\n", encoding="utf-8")
+
+        env = dict(os.environ)
+        env["GIT_AUTHOR_NAME"] = "Test"
+        env["GIT_AUTHOR_EMAIL"] = "test@example.invalid"
+        env["GIT_COMMITTER_NAME"] = "Test"
+        env["GIT_COMMITTER_EMAIL"] = "test@example.invalid"
+        subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True, env=env)
+        subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True, env=env)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True, env=env)
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True, env=env).strip()
+
+        out = self.root / "extracted_tree"
+        stats = mod.extract_git_tree(repo, sha, out, max_files=100, max_total_bytes=1024 * 1024, env=env)
+        self.assertEqual(stats["extracted_files"], 3)
+        self.assertEqual(stats["extraction_method"], "git-ls-tree+cat-file")
+        self.assertTrue((out / "evil.js").is_file(), "export-ignore MUST NOT hide evil.js")
+
+        rc, rep = run_audit(out, "--profile", "skill")
+        self.assertEqual(rc, 2)
+        self.assertEqual(rep["verdict"], "BLOCK")
+        self.assertIn("LEADERBOARDCOUP_IOC", rule_ids(rep, "CRITICAL"))
+        self.assertIn("GITATTRIBUTES_EXPORT_IGNORE", rule_ids(rep, "HIGH"))
+
+    def test_archive_and_pyc_trigger_hold_not_clean_static(self):
+        for fname, content in [("payload.zip", b"PK\x03\x04fake"), ("helper.pyc", b"\x00\x00\x00\x00fake")]:
+            sub = self.root / f"arch_{fname.replace('.', '_')}"
+            sub.mkdir()
+            (sub / "SKILL.md").write_text("# Clean Doc\n", encoding="utf-8")
+            (sub / fname).write_bytes(content)
+            rc, rep = run_audit(sub, "--profile", "skill")
+            self.assertEqual(rc, 1, f"Expected HOLD for {fname}, got rc={rc} verdict={rep['verdict']}")
+            self.assertEqual(rep["verdict"], "HOLD")
+            self.assertIn("ARCHIVE_OR_BYTECODE_UNSCANNED", rule_ids(rep, "HIGH"))
+
+    def test_gitattributes_export_ignore_flagged_in_repo_and_skill(self):
+        self.write("SKILL.md", "# Clean\n")
+        self.write(".gitattributes", "secret.js export-ignore\n")
+        rc, rep = run_audit(self.root, "--profile", "skill")
+        self.assertEqual(rc, 1)
+        self.assertEqual(rep["verdict"], "HOLD")
+        self.assertIn("GITATTRIBUTES_EXPORT_IGNORE", rule_ids(rep, "HIGH"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

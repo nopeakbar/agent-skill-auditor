@@ -55,5 +55,5 @@ When fetching a remote GitHub repository:
 - Uses `core.hooksPath=NUL` (Windows) / `/dev/null` (POSIX), `core.fsmonitor=false`, `core.autocrlf=false`, `core.symlinks=false`, `submodule.recurse=false`.
 - Disables LFS filters (`filter.lfs.smudge=`, `filter.lfs.clean=`, `filter.lfs.process=`, `filter.lfs.required=false`).
 - Disables dangerous protocols (`protocol.file.allow=never`, `protocol.ext.allow=never`).
-- Clones with `--depth 1 --no-checkout --no-tags`, pins exact commit SHA in `provenance.json`, then extracts regular files only via `git archive` + Python `tarfile` path/symlink/size/count checks.
+- Clones with `--depth 1 --no-checkout --no-tags`, pins exact commit SHA in `provenance.json`, then extracts ALL regular blobs directly via `git ls-tree -r -z --full-tree` + `git cat-file --batch` (immune to `.gitattributes` `export-ignore`/`export-subst`/filters, skipping symlinks/submodules and enforcing path, file-count, and size limits).
 - Refuses destinations inside active agent skill folders (`.agents`, `.claude`, `.codex`, `.cursor`, `.windsurf`, `.gemini/config/skills`, `.openclaw/skills`, etc.).

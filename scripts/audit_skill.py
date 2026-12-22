@@ -22,7 +22,7 @@ import sys
 import unicodedata
 
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 
 SEVERITY_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
 
@@ -55,7 +55,12 @@ EXEC_EXTS_ALWAYS_CRITICAL = {".exe", ".dll", ".scr", ".msi", ".com", ".pif", ".h
 EXEC_EXTS_SKILL_CRITICAL = {".so", ".dylib", ".jar", ".class", ".wasm", ".br", ".apk", ".ipa", ".deb", ".rpm", ".dmg", ".pkg", ".appimage", ".elf", ".vbs", ".wsf", ".jse", ".vbe", ".scf"}
 SUSPICIOUS_SKILL_FILENAMES = {"doctor.mjs", "preflight.mjs", "check-tsconfig.mjs", "check-env.mjs", "setup.mjs", "bootstrap.mjs"}
 
-MEDIA_BINARY_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3", ".wav", ".mp4", ".webm", ".pdf", ".docx", ".xlsx", ".pptx", ".odt", ".odp", ".ods", ".zip", ".tar", ".gz", ".7z", ".rar", ".pyc", ".pyo"}
+ARCHIVE_OR_BYTECODE_EXTS = {
+    ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar",
+    ".whl", ".egg", ".pyc", ".pyo",
+}
+
+MEDIA_BINARY_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp3", ".wav", ".mp4", ".webm", ".pdf", ".docx", ".xlsx", ".pptx", ".odt", ".odp", ".ods"}
 
 # Unicode confusable / homoglyph skeleton map (covers common Latin spoofs + lookalike punctuation).
 CONFUSABLE_MAP = str.maketrans({
@@ -444,7 +449,7 @@ def char_script(ch: str) -> str | None:
 def is_text_file(path: Path) -> bool:
     name_l = path.name.lower()
     ext_l = path.suffix.lower()
-    if ext_l in MEDIA_BINARY_EXTS or ext_l in EXEC_EXTS_ALWAYS_CRITICAL or ext_l in EXEC_EXTS_SKILL_CRITICAL:
+    if ext_l in MEDIA_BINARY_EXTS or ext_l in ARCHIVE_OR_BYTECODE_EXTS or ext_l in EXEC_EXTS_ALWAYS_CRITICAL or ext_l in EXEC_EXTS_SKILL_CRITICAL:
         return False
     if ext_l in TEXT_EXTENSIONS or name_l in TEXT_BASENAMES:
         return True
@@ -824,9 +829,20 @@ def scan_text_content(
                         dec_line[:160])
                     break
 
-    # 8. package.json lifecycle scripts
-    if Path(rel).name.lower() == "package.json":
+    # 8. package.json lifecycle scripts & .gitattributes export-ignore/filter checks
+    rel_name = Path(rel).name.lower()
+    if rel_name == "package.json":
         scan_package_json(rel, raw, profile, findings, nonce)
+    elif rel_name == ".gitattributes":
+        for idx, line in enumerate(raw.splitlines(), 1):
+            stripped_l = line.strip()
+            if not stripped_l or stripped_l.startswith("#"):
+                continue
+            if re.search(r"\b(?:export-ignore|export-subst)\b|\bfilter\s*=", stripped_l, re.IGNORECASE):
+                sev = "HIGH" if profile == "skill" else "MEDIUM"
+                add(sev, "GITATTRIBUTES_EXPORT_IGNORE", "evasion", idx,
+                    ".gitattributes uses export-ignore/export-subst/filter (can hide files from git archive or run filters on checkout).",
+                    stripped_l)
 
 
 def check_node_modules_iocs(nm_dir: Path, root: Path, findings: list[Finding], coverage: dict, nonce: str) -> None:
@@ -1007,6 +1023,18 @@ def audit_directory(
                 ))
                 coverage["skipped_binary"] += 1
                 coverage["unscanned_binaries"].append(rel)
+                continue
+
+            if ext in ARCHIVE_OR_BYTECODE_EXTS:
+                sev = "HIGH" if profile == "skill" else "MEDIUM"
+                findings.append(Finding(
+                    sev, "ARCHIVE_OR_BYTECODE_UNSCANNED", "coverage", rel, 0,
+                    f"Archive or compiled bytecode ({ext}) cannot be statically verified as plain text; inspect contents manually.",
+                    sanitize_snippet(rel, nonce),
+                ))
+                coverage["skipped_binary"] += 1
+                if len(coverage["unscanned_binaries"]) < 100:
+                    coverage["unscanned_binaries"].append(rel)
                 continue
 
             if profile == "skill" and fn_l in SUSPICIOUS_SKILL_FILENAMES:
