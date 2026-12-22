@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.12"]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit tests
+        run: python -X utf8 -m unittest discover -s tests -v
+
+      - name: Verify SKILL.md frontmatter
+        shell: python
+        run: |
+          import re, pathlib, sys
+          text = pathlib.Path("SKILL.md").read_text(encoding="utf-8")
+          m = re.match(r"^---\n(.*?)\n---", text, re.DOTALL)
+          assert m, "Missing YAML frontmatter"
+          fm = m.group(1)
+          assert re.search(r"(?m)^name:\s*skill-auditor\s*$", fm), "Invalid or missing name"
+          assert re.search(r"(?m)^description:\s+", fm), "Missing description"
+          print("SKILL.md frontmatter OK")
