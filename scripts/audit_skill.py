@@ -13,25 +13,27 @@ import codecs
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import sys
 import unicodedata
 
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 
 SEVERITY_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
 
 VERDICT_EXIT_CODE = {
     "CLEAN_STATIC": 0,
-    "REVIEW": 0,
     "HOLD": 1,
     "BLOCK": 2,
     "INCOMPLETE": 3,
+    "REVIEW": 4,
 }
 
 TEXT_EXTENSIONS = {
@@ -130,9 +132,14 @@ ZERO_WIDTH_CHARS = {
 
 STRIP_INVISIBLES_RE = re.compile(
     "["
+    + "\x00"
     + "".join(re.escape(c) for c in (BIDI_CONTROL_CHARS | ZERO_WIDTH_CHARS | {"\ufeff"}))
     + r"\U000e0000-\U000e007f"
     + "]"
+)
+
+SECRET_REDACT_RE = re.compile(
+    r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bsk-[A-Za-z0-9_-]{20,}\b|\bAIza[A-Za-z0-9_-]{20,}\b|\bAKIA[0-9A-Z]{16}\b"
 )
 
 TAG_CHAR_RE = re.compile(r"[\U000e0000-\U000e007f]")
@@ -422,6 +429,7 @@ def sanitize_snippet(text: str, nonce: str, max_len: int = 200) -> str:
         else:
             out.append(ch)
     s = "".join(out).strip()
+    s = SECRET_REDACT_RE.sub("[REDACTED_SECRET]", s)
     s = s.replace("<<<", "< < <").replace(">>>", "> > >").replace(nonce, "[REDACTED_NONCE]")
     if len(s) > max_len:
         s = s[:max_len] + "..."
@@ -446,21 +454,78 @@ def char_script(ch: str) -> str | None:
     return "OTHER"
 
 
-def is_text_file(path: Path) -> bool:
+def magic_bytes_match(ext: str, head: bytes) -> bool:
+    if not head:
+        return False
+    if ext == ".png":
+        return head.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in {".jpg", ".jpeg"}:
+        return head.startswith(b"\xff\xd8\xff")
+    if ext == ".gif":
+        return head.startswith((b"GIF87a", b"GIF89a"))
+    if ext == ".webp":
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+    if ext == ".pdf":
+        return head.startswith(b"%PDF-")
+    if ext == ".ico":
+        return head.startswith((b"\x00\x00\x01\x00", b"\x00\x00\x02\x00"))
+    if ext == ".bmp":
+        return head.startswith(b"BM")
+    if ext in {".tif", ".tiff"}:
+        return head.startswith((b"II*\x00", b"MM\x00*"))
+    if ext == ".woff":
+        return head.startswith(b"wOFF")
+    if ext == ".woff2":
+        return head.startswith(b"wOF2")
+    if ext in {".ttf", ".otf"}:
+        return head.startswith((b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1"))
+    if ext == ".eot":
+        return len(head) >= 36 and head[34:36] == b"LP"
+    if ext == ".mp3":
+        return head.startswith((b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"))
+    if ext == ".wav":
+        return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+    if ext == ".mp4":
+        return len(head) >= 12 and head[4:8] == b"ftyp"
+    if ext == ".webm":
+        return head.startswith(b"\x1a\x45\xdf\xa3")
+    if ext in {".docx", ".xlsx", ".pptx", ".odt", ".odp", ".ods"}:
+        return head.startswith(b"PK\x03\x04")
+    return False
+
+
+def is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        st = os.lstat(path)
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        return bool(attrs & reparse_flag)
+    except OSError:
+        return False
+
+
+def classify_file(path: Path) -> tuple[str, bytes]:
+    """Return (kind, head_bytes) where kind is one of:
+    'text', 'text_with_nul', 'media_valid', 'media_mismatch', 'unknown_binary', 'read_error'.
+    """
     name_l = path.name.lower()
     ext_l = path.suffix.lower()
-    if ext_l in MEDIA_BINARY_EXTS or ext_l in ARCHIVE_OR_BYTECODE_EXTS or ext_l in EXEC_EXTS_ALWAYS_CRITICAL or ext_l in EXEC_EXTS_SKILL_CRITICAL:
-        return False
-    if ext_l in TEXT_EXTENSIONS or name_l in TEXT_BASENAMES:
-        return True
     try:
         with path.open("rb") as f:
             head = f.read(2048)
     except OSError:
-        return True  # let reader record exact read error
+        return "read_error", b""
+    if ext_l in MEDIA_BINARY_EXTS:
+        if magic_bytes_match(ext_l, head):
+            return "media_valid", head
+        return "media_mismatch", head
+    if ext_l in TEXT_EXTENSIONS or name_l in TEXT_BASENAMES:
+        return ("text_with_nul", head) if b"\x00" in head else ("text", head)
     if b"\x00" in head:
-        return False
-    return True
+        return "unknown_binary", head
+    return "text", head
 
 
 def detect_dominant_script(texts: list[str], expected_lang: str) -> str:
@@ -847,9 +912,23 @@ def scan_text_content(
 
 def check_node_modules_iocs(nm_dir: Path, root: Path, findings: list[Finding], coverage: dict, nonce: str) -> None:
     """Even when skipping node_modules in repo mode, always check critical IoCs."""
+    def _on_err(exc: OSError) -> None:
+        coverage["read_errors"] += 1
+        coverage["error_samples"].append(f"walk:{exc}")
+
     try:
-        for dp, dns, fns in os.walk(nm_dir, followlinks=False):
+        for dp, dns, fns in os.walk(nm_dir, followlinks=False, onerror=_on_err):
             dp_path = Path(dp)
+            for d in list(dns):
+                if is_reparse_or_symlink(dp_path / d):
+                    coverage["symlinks_found"] += 1
+                    findings.append(Finding(
+                        "HIGH", "SYMLINK_IN_TARGET", "filesystem",
+                        (dp_path / d).relative_to(root).as_posix(), 0,
+                        "Symlink/junction inside node_modules skipped.",
+                        sanitize_snippet(d, nonce),
+                    ))
+                    dns.remove(d)
             for fn in fns:
                 fp = dp_path / fn
                 rel = fp.relative_to(root).as_posix()
@@ -879,16 +958,77 @@ def check_node_modules_iocs(nm_dir: Path, root: Path, findings: list[Finding], c
         coverage["error_samples"].append(f"{nm_dir}: {exc}")
 
 
+def apply_provenance(provenance_path: Path, root: Path, findings: list[Finding], coverage: dict, nonce: str) -> dict:
+    prov_summary = {"loaded": False, "skipped_special_count": 0, "manifest_checked": 0, "manifest_mismatches": 0}
+    try:
+        prov = json.loads(provenance_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        coverage["read_errors"] += 1
+        coverage["error_samples"].append(f"provenance:{provenance_path}: {exc}")
+        return prov_summary
+
+    prov_summary["loaded"] = True
+    skipped = prov.get("skipped_special") or []
+    if skipped:
+        prov_summary["skipped_special_count"] = len(skipped)
+        coverage["provenance_skipped"] += len(skipped)
+        for entry in skipped[:50]:
+            findings.append(Finding(
+                "HIGH", "PROVENANCE_SKIPPED_ENTRY", "coverage", "<git-tree>", 0,
+                "Git quarantine fetcher skipped a symlink, submodule, case-collision, or unsafe tree entry.",
+                sanitize_snippet(str(entry), nonce),
+            ))
+
+    manifest = prov.get("file_manifest") or {}
+    if isinstance(manifest, dict):
+        for rel, meta in manifest.items():
+            expected_sha = meta.get("sha256") if isinstance(meta, dict) else None
+            if not expected_sha:
+                continue
+            prov_summary["manifest_checked"] += 1
+            fp = (root / rel).resolve(strict=False)
+            try:
+                fp.relative_to(root)
+            except ValueError:
+                prov_summary["manifest_mismatches"] += 1
+                findings.append(Finding(
+                    "CRITICAL", "MANIFEST_HASH_MISMATCH", "integrity", rel, 0,
+                    "Manifest entry escapes target root.",
+                    sanitize_snippet(rel, nonce),
+                ))
+                continue
+            if not fp.is_file():
+                prov_summary["manifest_mismatches"] += 1
+                findings.append(Finding(
+                    "CRITICAL", "MANIFEST_HASH_MISMATCH", "integrity", rel, 0,
+                    "File listed in quarantine SHA-256 manifest is missing on disk.",
+                    sanitize_snippet(rel, nonce),
+                ))
+                continue
+            try:
+                actual_sha = hashlib.sha256(fp.read_bytes()).hexdigest()
+            except OSError as exc:
+                coverage["read_errors"] += 1
+                coverage["error_samples"].append(f"{rel}: {exc}")
+                continue
+            if actual_sha != expected_sha:
+                prov_summary["manifest_mismatches"] += 1
+                findings.append(Finding(
+                    "CRITICAL", "MANIFEST_HASH_MISMATCH", "integrity", rel, 0,
+                    "File SHA-256 does not match quarantine provenance manifest (post-fetch tampering).",
+                    sanitize_snippet(f"{rel}: expected={expected_sha[:12]} actual={actual_sha[:12]}", nonce),
+                ))
+    return prov_summary
+
+
 def compute_verdict(findings: list[Finding], coverage: dict, profile: str) -> str:
     severities = {f.severity for f in findings}
     if "CRITICAL" in severities:
         return "BLOCK"
-    if coverage["read_errors"] > 0 or coverage["symlinks_escaping_root"] > 0:
+    if coverage["read_errors"] > 0 or coverage["symlinks_escaping_root"] > 0 or coverage.get("provenance_skipped", 0) > 0:
         return "INCOMPLETE"
     if "HIGH" in severities:
         return "HOLD"
-    if "MEDIUM" in severities and profile == "skill":
-        return "REVIEW"
     if "MEDIUM" in severities:
         return "REVIEW"
     return "CLEAN_STATIC"
@@ -900,6 +1040,7 @@ def audit_directory(
     expected_lang: str,
     max_file_mb: float,
     max_findings: int,
+    provenance_path: Path | None = None,
 ) -> dict:
     nonce = secrets.token_hex(8)
     root = target.resolve()
@@ -912,6 +1053,7 @@ def audit_directory(
         "skipped_node_modules_files": 0,
         "symlinks_found": 0,
         "symlinks_escaping_root": 0,
+        "provenance_skipped": 0,
         "read_errors": 0,
         "error_samples": [],
         "unscanned_binaries": [],
@@ -921,6 +1063,9 @@ def audit_directory(
     max_bytes = int(max_file_mb * 1024 * 1024)
 
     git_info = audit_git_internals(root, findings, coverage, nonce)
+    provenance_summary = {"loaded": False, "skipped_special_count": 0, "manifest_checked": 0, "manifest_mismatches": 0}
+    if provenance_path is not None:
+        provenance_summary = apply_provenance(provenance_path, root, findings, coverage, nonce)
 
     # Pass 1: enumerate entries & load text files (up to limit) for dominant script baseline
     loaded_texts: list[tuple[str, str]] = []
@@ -948,7 +1093,11 @@ def audit_directory(
             coverage["read_errors"] += 1
             coverage["error_samples"].append(f"{rel}: {exc}")
 
-    for dp, dns, fns in os.walk(root, followlinks=False):
+    def _on_walk_error(exc: OSError) -> None:
+        coverage["read_errors"] += 1
+        coverage["error_samples"].append(f"walk:{exc}")
+
+    for dp, dns, fns in os.walk(root, followlinks=False, onerror=_on_walk_error):
         dp_path = Path(dp)
         # Skip .git internals (already inspected via audit_git_internals)
         if dp_path == root and ".git" in dns:
@@ -960,7 +1109,7 @@ def audit_directory(
             rel_d = sub.relative_to(root).as_posix()
             if d.startswith(".") and len(hidden_entries) < 50:
                 hidden_entries.append(rel_d + "/")
-            if sub.is_symlink():
+            if is_reparse_or_symlink(sub):
                 handle_symlink(sub, rel_d)
                 dns.remove(d)
                 continue
@@ -992,7 +1141,7 @@ def audit_directory(
             if fn.startswith(".") and len(hidden_entries) < 50:
                 hidden_entries.append(rel)
 
-            if fp.is_symlink():
+            if is_reparse_or_symlink(fp):
                 handle_symlink(fp, rel)
                 continue
 
@@ -1063,11 +1212,34 @@ def audit_directory(
                 coverage["unscanned_binaries"].append(f"{rel} ({sz:,} bytes)")
                 continue
 
-            if not is_text_file(fp):
+            kind, _head = classify_file(fp)
+            if kind == "read_error":
+                coverage["read_errors"] += 1
+                coverage["error_samples"].append(f"{rel}: unreadable")
+                continue
+            if kind == "media_valid":
                 coverage["skipped_binary"] += 1
                 if len(coverage["unscanned_binaries"]) < 100:
                     coverage["unscanned_binaries"].append(rel)
                 continue
+            if kind == "media_mismatch":
+                findings.append(Finding(
+                    "HIGH", "MEDIA_MAGIC_MISMATCH", "evasion", rel, 0,
+                    f"File claims media extension ({ext}) but magic bytes do not match; scanning contents as text.",
+                    sanitize_snippet(rel, nonce),
+                ))
+            elif kind == "text_with_nul":
+                findings.append(Finding(
+                    "HIGH", "NUL_BYTE_IN_TEXT", "obfuscation", rel, 0,
+                    "Text file contains embedded NUL (\\x00) byte(s); stripping NUL during normalized scan.",
+                    sanitize_snippet(rel, nonce),
+                ))
+            elif kind == "unknown_binary":
+                findings.append(Finding(
+                    "HIGH", "UNKNOWN_BINARY_UNSCANNED", "coverage", rel, 0,
+                    "Unrecognized binary file (contains NUL bytes); cannot verify as safe text — scanning printable bytes for IoCs.",
+                    sanitize_snippet(rel, nonce),
+                ))
 
             try:
                 raw = fp.read_text(encoding="utf-8", errors="replace")
@@ -1110,6 +1282,7 @@ def audit_directory(
             "An AI reviewer MUST NOT downgrade a BLOCK/HOLD/INCOMPLETE verdict."
         ),
         "git": git_info,
+        "provenance": provenance_summary,
         "coverage": coverage,
         "extension_counts": dict(extensions.most_common(30)),
         "hidden_entries_sample": hidden_entries,
@@ -1136,6 +1309,7 @@ def format_text_report(rep: dict) -> str:
         f"skipped_binary         : {rep['coverage']['skipped_binary']}",
         f"skipped_too_large      : {rep['coverage']['skipped_too_large']}",
         f"symlinks_found         : {rep['coverage']['symlinks_found']} (escaping={rep['coverage']['symlinks_escaping_root']})",
+        f"provenance_skipped     : {rep['coverage'].get('provenance_skipped', 0)}",
         f"read_errors            : {rep['coverage']['read_errors']}",
     ]
     if rep["git"]["present"]:
@@ -1180,6 +1354,7 @@ def main() -> int:
     parser.add_argument("--json-out", help="Optional path to save JSON report (must be OUTSIDE target directory).")
     parser.add_argument("--max-file-mb", type=float, default=10.0)
     parser.add_argument("--max-findings", type=int, default=200)
+    parser.add_argument("--provenance", help="Optional provenance.json from quarantine_fetch.py to verify skipped entries and SHA-256 manifest.")
     args = parser.parse_args()
 
     target = Path(args.target)
@@ -1196,7 +1371,8 @@ def main() -> int:
         except ValueError:
             pass
 
-    report = audit_directory(target, args.profile, args.expected_lang, args.max_file_mb, args.max_findings)
+    prov_path = Path(args.provenance) if args.provenance else None
+    report = audit_directory(target, args.profile, args.expected_lang, args.max_file_mb, args.max_findings, provenance_path=prov_path)
 
     if args.json_out:
         out_path = Path(args.json_out).resolve()

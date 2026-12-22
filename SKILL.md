@@ -20,7 +20,7 @@ description: Use when auditing an untrusted AI agent skill, SKILL.md package, sk
 
 Resolve scripts relative to the directory containing this `SKILL.md` (do not assume a single runtime install path):
 - `scripts/audit_skill.py` — Pure-stdlib read-only static auditor (fail-closed, coverage ledger, Unicode/homoglyph/script profiling, multilingual injection signatures, randomized nonce-escaped output).
-- `scripts/quarantine_fetch.py` — Pure-stdlib safe Git quarantine fetcher (`hooksPath=NUL`, `fsmonitor=false`, `symlinks=false`, LFS filters disabled, `--no-checkout`, direct `git ls-tree -r -z` + `git cat-file --batch` blob extraction immune to `.gitattributes` `export-ignore`, into temp quarantine outside all active agent folders).
+- `scripts/quarantine_fetch.py` — Pure-stdlib safe Git quarantine fetcher (`hooksPath=NUL`, `fsmonitor=false`, `symlinks=false`, LFS filters disabled, minimal Git env with `GIT_CONFIG_NOSYSTEM=1`/`GIT_CONFIG_GLOBAL=NUL`, `--no-checkout`, direct `git ls-tree -r -z -l` + chunked `git cat-file --batch` extraction with case-collision detection and per-file SHA-256 manifest, automatically passed via `--provenance` to `audit_skill.py`).
 - `references/severity-and-rules.md` — Full severity matrix, `skill` vs `repo` profiles, false-positive guidance, and safe web-search rules.
 - `references/multilingual-evasion.md` — Unicode confusables, Trojan Source/bidi, tag characters, script anomaly handling, and multilingual attack examples.
 

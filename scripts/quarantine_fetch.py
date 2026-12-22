@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import io
 import ipaddress
 import json
@@ -144,36 +145,59 @@ def _validate_rel_posix_path(rel_path: str) -> PurePosixPath | None:
     return posix
 
 
-def extract_git_tree(repo_dir: Path, commit_sha: str, out_dir: Path, max_files: int, max_total_bytes: int, env: dict[str, str] | None = None) -> dict:
-    """Extract all regular blobs from a commit tree via ls-tree + cat-file --batch.
+def minimal_git_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    src = os.environ if base_env is None else base_env
+    keep = ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "HOME", "USERPROFILE")
+    env = {k: src[k] for k in keep if k in src}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_LFS_SKIP_SMUDGE"] = "1"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "NUL" if os.name == "nt" else "/dev/null"
+    return env
 
-    Completely bypasses .gitattributes (export-ignore, export-subst, filters) and
-    never creates symlinks, submodules, or path-traversing files on disk.
+
+def extract_git_tree(
+    repo_dir: Path,
+    commit_sha: str,
+    out_dir: Path,
+    max_files: int,
+    max_total_bytes: int,
+    env: dict[str, str] | None = None,
+    batch_size: int = 500,
+) -> dict:
+    """Extract all regular blobs from a commit tree via ls-tree -l + chunked cat-file --batch.
+
+    Completely bypasses .gitattributes (export-ignore, export-subst, filters),
+    avoids pipe deadlocks on large trees, rejects case-insensitive collisions,
+    records per-file SHA-256 hashes, and never creates symlinks or submodules.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     out_resolved = out_dir.resolve()
-    run_env = dict(os.environ) if env is None else dict(env)
-    run_env["GIT_TERMINAL_PROMPT"] = "0"
-    run_env["GIT_LFS_SKIP_SMUDGE"] = "1"
+    run_env = minimal_git_env(env)
 
     ls = subprocess.run(
-        git_hardened_prefix() + ["-C", str(repo_dir), "ls-tree", "-r", "-z", "--full-tree", commit_sha],
+        git_hardened_prefix() + ["-C", str(repo_dir), "ls-tree", "-r", "-z", "-l", "--full-tree", commit_sha],
         capture_output=True, env=run_env, timeout=120,
     )
     if ls.returncode != 0:
         raise RuntimeError(f"ERROR: git ls-tree failed:\n{ls.stderr.decode('utf-8', errors='replace').strip()}")
 
-    entries: list[tuple[PurePosixPath, str]] = []
+    entries: list[tuple[PurePosixPath, str, int]] = []
     skipped_special: list[str] = []
+    case_collisions: list[str] = []
+    seen_casefolded: dict[str, str] = {}
+    planned_bytes = 0
+
     for raw_entry in ls.stdout.split(b"\x00"):
         if not raw_entry:
             continue
         try:
             meta_b, path_b = raw_entry.split(b"\t", 1)
             meta = meta_b.decode("ascii")
-            mode, obj_type, oid = meta.split(" ")
+            meta_parts = meta.split()
+            mode, obj_type, oid, size_str = meta_parts[0], meta_parts[1], meta_parts[2], meta_parts[3]
             rel_path = path_b.decode("utf-8", errors="surrogateescape")
-        except ValueError:
+        except (ValueError, IndexError):
             skipped_special.append("MALFORMED_TREE_ENTRY")
             continue
         posix = _validate_rel_posix_path(rel_path)
@@ -189,54 +213,88 @@ def extract_git_tree(repo_dir: Path, commit_sha: str, out_dir: Path, max_files: 
         if not re.fullmatch(r"[0-9a-f]{40,64}", oid):
             skipped_special.append(f"INVALID_OID:{rel_path}")
             continue
-        entries.append((posix, oid))
+        try:
+            declared_size = int(size_str)
+        except ValueError:
+            skipped_special.append(f"INVALID_SIZE:{rel_path}")
+            continue
+        if declared_size < 0:
+            skipped_special.append(f"INVALID_SIZE:{rel_path}")
+            continue
+        fold = posix.as_posix().casefold()
+        if fold in seen_casefolded:
+            msg = f"CASE_COLLISION:{seen_casefolded[fold]}|{posix.as_posix()}"
+            case_collisions.append(msg)
+            skipped_special.append(msg)
+            continue
+        seen_casefolded[fold] = posix.as_posix()
+        planned_bytes += declared_size
+        if planned_bytes > max_total_bytes:
+            raise RuntimeError(f"REFUSED: Tree declared size exceeds max extracted size ({max_total_bytes} bytes).")
+        entries.append((posix, oid, declared_size))
 
     if len(entries) > max_files:
         raise RuntimeError(f"REFUSED: Tree exceeds max file count ({max_files}).")
 
     extracted = 0
     total_bytes = 0
-    if entries:
-        batch_input = ("\n".join(oid for _, oid in entries) + "\n").encode("ascii")
-        proc = subprocess.Popen(
-            git_hardened_prefix() + ["-C", str(repo_dir), "cat-file", "--batch"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env,
-        )
-        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-        try:
-            proc.stdin.write(batch_input)
-            proc.stdin.close()
-            for posix, expected_oid in entries:
-                header = proc.stdout.readline()
-                if not header:
-                    raise RuntimeError(f"ERROR: Unexpected EOF reading blob {expected_oid}")
-                parts = header.decode("ascii").strip().split()
-                if len(parts) < 3 or parts[1] != "blob":
-                    skipped_special.append(f"MISSING_OR_NON_BLOB:{posix.as_posix()}")
-                    continue
-                size = int(parts[2])
-                if total_bytes + size > max_total_bytes:
-                    proc.kill()
-                    raise RuntimeError(f"REFUSED: Tree exceeds max extracted size ({max_total_bytes} bytes).")
-                data = proc.stdout.read(size)
-                trailing = proc.stdout.read(1)
-                if len(data) != size or trailing != b"\n":
-                    raise RuntimeError(f"ERROR: Truncated blob data for {posix.as_posix()}")
-                target = (out_resolved / Path(*posix.parts)).resolve()
-                target.relative_to(out_resolved)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(data)
-                extracted += 1
-                total_bytes += size
-        finally:
-            stderr_out = proc.stderr.read().decode("utf-8", errors="replace").strip()
-            proc.stdout.close()
-            proc.stderr.close()
-            rc = proc.wait(timeout=30)
-        if rc != 0:
-            raise RuntimeError(f"ERROR: git cat-file failed (rc={rc}):\n{stderr_out}")
+    file_manifest: dict[str, dict[str, object]] = {}
 
-    return {"extracted_files": extracted, "extracted_bytes": total_bytes, "skipped_special": skipped_special, "extraction_method": "git-ls-tree+cat-file"}
+    for start in range(0, len(entries), batch_size):
+        chunk = entries[start : start + batch_size]
+        batch_input = ("\n".join(oid for _, oid, _ in chunk) + "\n").encode("ascii")
+        proc = subprocess.run(
+            git_hardened_prefix() + ["-C", str(repo_dir), "cat-file", "--batch"],
+            input=batch_input,
+            capture_output=True,
+            env=run_env,
+            timeout=120,
+        )
+        if proc.returncode != 0:
+            stderr_out = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"ERROR: git cat-file failed (rc={proc.returncode}):\n{stderr_out}")
+
+        buf = proc.stdout
+        pos = 0
+        for posix, expected_oid, _declared_size in chunk:
+            nl = buf.find(b"\n", pos)
+            if nl == -1:
+                raise RuntimeError(f"ERROR: Unexpected EOF reading blob header {expected_oid}")
+            header_parts = buf[pos:nl].decode("ascii").strip().split()
+            pos = nl + 1
+            if len(header_parts) < 3 or header_parts[0] != expected_oid or header_parts[1] != "blob":
+                skipped_special.append(f"MISSING_OR_MISMATCHED_BLOB:{posix.as_posix()}")
+                continue
+            size = int(header_parts[2])
+            if total_bytes + size > max_total_bytes:
+                raise RuntimeError(f"REFUSED: Tree exceeds max extracted size ({max_total_bytes} bytes).")
+            end = pos + size
+            if end + 1 > len(buf) or buf[end : end + 1] != b"\n":
+                raise RuntimeError(f"ERROR: Truncated blob data for {posix.as_posix()}")
+            data = buf[pos:end]
+            pos = end + 1
+
+            target = (out_resolved / Path(*posix.parts)).resolve()
+            target.relative_to(out_resolved)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+            file_manifest[posix.as_posix()] = {
+                "oid": expected_oid,
+                "size": size,
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+            extracted += 1
+            total_bytes += size
+
+    return {
+        "extracted_files": extracted,
+        "extracted_bytes": total_bytes,
+        "skipped_special": skipped_special,
+        "case_collisions": case_collisions,
+        "file_manifest": file_manifest,
+        "extraction_method": "git-ls-tree-l+chunked-cat-file",
+    }
 
 
 def git_hardened_prefix() -> list[str]:
@@ -292,9 +350,7 @@ def main() -> int:
         cmd += ["--branch", args.ref]
     cmd += ["--", url, str(repo_dir)]
 
-    env = dict(os.environ)
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_LFS_SKIP_SMUDGE"] = "1"
+    env = minimal_git_env()
 
     clone = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env, timeout=120)
     if clone.returncode != 0:
@@ -324,13 +380,20 @@ def main() -> int:
         "extracted_dir": str(extracted_dir),
         **stats,
     }
-    (quarantine_dir / "provenance.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")
-    print(json.dumps(provenance, indent=2))
+    provenance_path = quarantine_dir / "provenance.json"
+    provenance_path.write_text(json.dumps(provenance, indent=2), encoding="utf-8")
+    summary = {k: v for k, v in provenance.items() if k != "file_manifest"}
+    summary["manifest_entries"] = len(provenance.get("file_manifest", {}))
+    print(json.dumps(summary, indent=2))
 
     if args.run_audit:
         auditor = Path(__file__).resolve().parent / "audit_skill.py"
         audit_proc = subprocess.run(
-            [sys.executable, "-X", "utf8", str(auditor), str(extracted_dir), "--profile", args.profile],
+            [
+                sys.executable, "-X", "utf8", str(auditor),
+                str(extracted_dir), "--profile", args.profile,
+                "--provenance", str(provenance_path),
+            ],
             timeout=120,
         )
         return audit_proc.returncode

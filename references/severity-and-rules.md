@@ -7,9 +7,9 @@ The static scanner (`scripts/audit_skill.py`) assigns the locked verdict strictl
 | Condition | Verdict | Exit Code | Meaning |
 |---|---|---|---|
 | Any `CRITICAL` finding | `BLOCK` | `2` | Do NOT install or run. Delete quarantine or perform full manual human forensics. |
-| `read_errors > 0` or `symlinks_escaping_root > 0` | `INCOMPLETE` | `3` | Fail-closed: audit could not verify every file/boundary. Never report as clean. |
-| Any `HIGH` finding | `HOLD` | `1` | Manual review required before install (includes unexpected scripts, homoglyphs, obfuscation, `eval`, suspicious helper names). |
-| Any `MEDIUM` finding | `REVIEW` | `0` | Needs context review (external hosts, install prerequisites, secret env refs, outbound network APIs). Not a silent pass. |
+| `read_errors > 0`, `symlinks_escaping_root > 0`, or `provenance_skipped > 0` | `INCOMPLETE` | `3` | Fail-closed: audit could not verify every file/boundary (including skipped symlinks, submodules, or case-collisions from Git quarantine). Never report as clean. |
+| Any `HIGH` finding | `HOLD` | `1` | Manual review required before install (includes unexpected scripts, homoglyphs, obfuscation, `eval`, archives/`.pyc`, unknown binaries, media magic-byte mismatches, `NUL` in text, `.gitattributes` `export-ignore`, suspicious helper names). |
+| Any `MEDIUM` finding | `REVIEW` | `4` | Needs context review (external hosts, install prerequisites, secret env refs, outbound network APIs, sudden Latin-script foreign imperatives). Distinct non-zero exit code (`4`) so automated callers cannot confuse `REVIEW` with `CLEAN_STATIC` (`0`). |
 | Zero CRITICAL/HIGH/MEDIUM and zero read errors | `CLEAN_STATIC` | `0` | Static checks passed only — AI social-engineering review + human sign-off are still mandatory. Never call anything "100% safe". |
 
 ## Profile Comparison (`skill` vs `repo`)
@@ -55,5 +55,7 @@ When fetching a remote GitHub repository:
 - Uses `core.hooksPath=NUL` (Windows) / `/dev/null` (POSIX), `core.fsmonitor=false`, `core.autocrlf=false`, `core.symlinks=false`, `submodule.recurse=false`.
 - Disables LFS filters (`filter.lfs.smudge=`, `filter.lfs.clean=`, `filter.lfs.process=`, `filter.lfs.required=false`).
 - Disables dangerous protocols (`protocol.file.allow=never`, `protocol.ext.allow=never`).
-- Clones with `--depth 1 --no-checkout --no-tags`, pins exact commit SHA in `provenance.json`, then extracts ALL regular blobs directly via `git ls-tree -r -z --full-tree` + `git cat-file --batch` (immune to `.gitattributes` `export-ignore`/`export-subst`/filters, skipping symlinks/submodules and enforcing path, file-count, and size limits).
+- Clones with `--depth 1 --no-checkout --no-tags` using minimal environment (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=NUL`/`/dev/null`, `GIT_TERMINAL_PROMPT=0`, `GIT_LFS_SKIP_SMUDGE=1`).
+- Pre-checks file count and total declared size via `git ls-tree -r -z -l --full-tree`, detects case-insensitive filename collisions, then extracts ALL regular blobs in chunked batches of 500 via `subprocess.run(input=..., timeout=120)` + `git cat-file --batch` (zero pipe deadlocks, immune to `.gitattributes` `export-ignore`/`export-subst`/filters, records per-file SHA-256 hashes in `provenance.json`).
+- Automatically passes `--provenance provenance.json` to `audit_skill.py` so skipped symlinks/submodules/collisions force `INCOMPLETE` and tampered files force `BLOCK` (`MANIFEST_HASH_MISMATCH`).
 - Refuses destinations inside active agent skill folders (`.agents`, `.claude`, `.codex`, `.cursor`, `.windsurf`, `.gemini/config/skills`, `.openclaw/skills`, etc.).
